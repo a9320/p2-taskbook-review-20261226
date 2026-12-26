@@ -1,0 +1,40 @@
+F-1～F-8 与 R-1～R-4 条目摘录（原文件中含这些编号的行，带行号；只读）· 生成于 20261226
+
+===== P0-验收/01  01-GPT终审-P0-ACCEPTED-20261225.md  (hits=7 of 112 lines) =====
+83	- **F-1～F-8（R3 遗留，继续有效）**：EvidenceStore 内容冲突检测；journal 持久化与恢复；UNKNOWN 账本语义；工具调用中断后的安全处理；稳定 ID 确定性；浅审计与安全隔离边界等 —— 在对应实施阶段逐项验收。
+84	- **R-1～R-4（R3.1 新增，P2 验收）**：
+85	  - R-1：T-11 重试耗尽判据（429、超时、网关不可用等路径）
+86	  - R-2：input_limit / contract 不重试（相同输入与配置不得重复触发原错误重试）
+87	  - R-3：平台状态映射（mock 平台事件验证 settled、expired 等语义）
+88	  - R-4：INV-5 结构化记录（不允许仅有 reason 字符串而缺少结构化依据）
+98	| P2 · 工程测试 | 尚未开始 | 按 F-1～F-8、R-1～R-4 和既定验收标准执行 |
+
+===== P0-验收/06  06-GPT建议13回件-全文-20261225.txt  (hits=8 of 265 lines) =====
+204	5.1 原有 F-1 至 F-8
+205	R3 遗留的 F-1 至 F-8 继续有效，特别是：
+213	5.2 R3.1 新增的 R-1 至 R-4
+216	R-1 | T-11 重试耗尽判据 | 429、超时、网关不可用等路径
+217	R-2 | input_limit / contract 不重试 | 相同输入与配置不得重复触发原错误重试
+218	R-3 | 平台状态映射 | mock 平台事件验证 settled、expired 等语义
+219	R-4 | INV-5 结构化记录 | 不允许仅有 reason 字符串而缺少结构化依据
+242	等待后续实施计划，按 F-1～F-8、R-1～R-4 和既定验收标准执行。
+
+===== P1-验收/01  01-GPT终审-P1-ACCEPTED-20261226.md  (hits=0 of 63 lines) =====
+
+===== docs/ZCode复核R2  ZCode独立复核-架构v0.3.0修订稿R2-20261225.md  (hits=9 of 59 lines) =====
+34	- **F-1 · EvidenceStore.append 现状不支持内容冲突检测**：`agent/evidence_store.py` 现 `append(item)` 在 `(operation_id, kind)` 命中时直接返回既有行，**不做内容比对**。R2 §5.5 要求「同 operation_id + 不同内容 → 拒绝冲突」→ P2 必须扩展（比较 `content_sha256`/canonical 内容，冲突抛 `EvidenceConflictError`）或由 EvidenceBridge 预检；并加测试。**这是代码事实，不属于 R2 描述错误，但属于上线前必须改的点。**
+35	- **F-2 · RUNNING 无候选的 deadline/budget 收尾缺口**：v0.2.3e T-10 守卫含「（有可提交候选）」；对「RUNNING 到 deadline/预算硬限但无候选」没有独立转移行。R2 §3.4 写「按既有平台收尾/关闭路径，不绕过 SubmitGate」，未新增转移。**列为待 GPT 确认点 #2**；若 GPT 认为需补一条合法转移，应只在 v0.3.0 明确（不改 v0.2.3e 文件）。
+36	- **F-3 · journal 写入者/fsync 需落成 P2 契约**：R2 §4.7 已规定 `RunJournalPort` 由外层实现持有、write-ahead 记录。**P2 必须把「模型调用前先持久化 `model_call_requested`（fsync）」作为崩溃注入测试断言**（否则恢复语义只是纸面）。
+37	- **F-4 · SubmissionEligibility 的持久化/审计**：R2 §3.3 新增外层对象；P2 应把它作为 VERIFYING 的 gate 决策记录写 audit/checkpoint（类比 v0.2.3e `gate_decision`），否则审计链缺口。已属 P2 实现范围。
+38	- **F-5 · 安定字段的增量改动只在适配层**：`attack_chains.chain_id/source_hypothesis_id`、`tool_calls`、`agent0.finding_id` 是 R2 新增（§4.2/§5.5）；**不得改 arcanum-spark master**，只在 P2 移植的 port 层生成；P2 契约测试需覆盖「主项目对象 dump 与 R2 字段并存、原字段不变」。
+39	- **F-6 · P1 工具浅审计结果（只读核对）**：对 `codeark/pitax/*`、`static_scan/taint_flow/dep_scan/pitax_scan/quarantine` 共 10 个文件做导入/IO 初筛：**未发现 socket/urllib/http/requests/subprocess 导入、无 `open()` 调用**（✓ 支持类别 1 判定）。但：`pitax_scan.py` 含可选 strands 装饰器（搬运时剥离）；`sanitizer.scan_directory` 走文件系统 rglob（P1 只搬 `scan_repo(files)` 内存版或限制范围，按 R2 §4.5「只接收 files dict」）。→ P1 必须复核并带入行为审计测试。
+40	- **F-7 · 模型调用账本为新增设计**：现有 `agent/budget.py` 仅 `record_model_usage(...)` 粒度；R2 §4.4/§4.7 的调用状态账本（REQUESTED/UNKNOWN/…）、`remaining_budget()`、`cancel()` 均为 P2 新增实现点；不存在于当前代码。R2 未声称已有——P2 需实现 + `test_model_gateway_ledger.py`。
+41	- **F-8 · 默认数值为建议值**：max_files=2000 / max_file_bytes=512KiB / max_total_bytes=8MiB / prompt_text=64KiB / output_limit=1MiB / timeout=30s 等均为可配置**建议默认**，未实测；P1/P2 需对照主项目 `ARCA_SCOUT_MAX_TOTAL_TOKENS=60000` 与镜像资源复核后定版。
+54	- 6 条实现级注意点（F-1…F-8）与 8 条默认值提示（F-8）已在本复核登记，属 P2 实施/P1 验收范围，不影响本次 P0 设计呈报。
+
+===== docs/ZCode复核R3.1  ZCode独立复核-架构v0.3.0补充修订R3.1-20261225.md  (hits=5 of 50 lines) =====
+37	- **R-1**：T-11 的「重试耗尽」判据（次数上限/退避/预算条件）由 `ModelGatewayAdapter`/配置决定；P2 必须把它与 T-32 的进入条件写成测试（含 429/超时/网关不可用重试耗尽路径）。
+38	- **R-2**：`input_limit` / `contract` 定为不重试（同输入同配置必失败）；若未来允许「修正输入后重试」应为新请求（新 run_id/新 request），设计上不把原错误重试化；P2 测试应按此断言。
+39	- **R-3**：B 表中 `platform_settled` 场景的 ledger 记录（closed/unknown）与 `platform_expired`（expired）引用 v0.2.3e T-13/T-25/T-22a 既有语义，未改动；P2 需在 mock 平台事件上验证。
+40	- **R-4**：INV-5 的「`node_errors` 或 `degradation_notes`」两种记录源需在 P2 契约测试中固定（不允许只写 reason 字符串而无任何结构化记录）。
+41	- R3 遗留的 F-1～F-8（实现级注意）仍有效，P1/P2 验收不变。
