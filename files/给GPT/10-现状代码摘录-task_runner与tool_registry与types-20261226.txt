@@ -1,0 +1,253 @@
+现状代码摘录（只读；行号为当前工作区文件行号）· 生成于 20261226
+
+===== TaskRunner.__init__（依赖装配）  [task_runner.py L60-100 of 1524] =====
+60	class TaskRunner:
+61	    def __init__(self, cfg: RunConfig, base_dir: Path | None = None,
+62	                 run_id: str | None = None):
+63	        self.cfg = cfg
+64	        self.base = Path(base_dir or cfg.data_dir)
+65	        self.state_dir = self.base / "state"
+66	        self.evidence_path = self.base / "evidence" / "evidence.jsonl"
+67	        self.audit_path = self.base / "audit" / "audit.jsonl"
+68	        self.clock = PlatformClock()
+69	        self.scheduler = LocalMockScheduler(self.clock)
+70	        self.model = LocalMockModel()
+71	        self.evidence = EvidenceStore(self.evidence_path)
+72	        self.checkpoint = CheckpointManager(self.state_dir)
+73	        self.budget = BudgetManager(self.base / "ledger" / "ledger.jsonl")
+74	        self.state = RunState.IDLE
+75	        self.state_history: list[str] = []
+76	        self.op_seq = 0
+77	        # 【G6】run_id 构造时注入（None 才自生成）；一次运行全部 audit 同一 run_id
+78	        self.run_id = run_id or uuid.uuid4().hex[:8]
+79	        # 【M3a】双 Gate 与外部副作用生命周期
+80	        self.submit_gate = SubmitGate()
+81	        self.retry_submit_gate = RetrySubmitGate()
+82	        self.sent_idempotency_keys: set[str] = set()
+83	        self.external_ops: list[dict] = []
+84	        # 【G1】同题只提交一次；【G2】本地事实（当前题上下文）
+85	        self._submitted_task_ids: set[str] = set()
+86	        self.current_task_id: str | None = None
+87	        self.current_segment_id: str | None = None
+88	        # 【G4/M3b §7】deadline/budget 判定源（bool|None；fail-closed）
+89	        # 私有字段由 __init__/refresh 直写；public 赋值=按字段注入（跨 refresh 保留）
+90	        self._budget_ok: bool | None = None
+91	        self._deadline_ok: bool | None = None
+92	        self._budget_ok_injected: bool = False
+93	        self._deadline_ok_injected: bool = False
+94	        # 【G7】已 audit 的平台 note（含 init 探测；保证 note 必进 audit）
+95	        self._audited_platform_notes: set[str] = set()
+96	        self._audit("run_start", {"run_id": self.run_id, "data_dir": str(self.base)})
+97	        self._sync_platform_notes_to_audit(source="init_probe")
+98	
+99	    # ---------- budget/deadline 权威属性（§7.4 注入标志生命周期） ----------
+100	    @property
+
+===== TaskRunner._call_mock_tool + run_one_task 到 T-09  [task_runner.py L331-400 of 1524] =====
+331	    def _call_mock_tool(self, task_id: str, segment_id: str, cycle_id: str) -> dict:
+332	        op_id = self._next_op_id()
+333	        result = mock_echo_tool(task_id)
+334	        self.evidence.append({
+335	            "operation_id": op_id, "task_id": task_id, "segment_id": segment_id,
+336	            "cycle_id": cycle_id, "kind": "tool_result",
+337	            "source": {"type": "tool", "name": "mock_echo", "call_id": op_id,
+338	                       "args_digest": hashlib.sha256(task_id.encode()).hexdigest(),
+339	                       "phase": "RUNNING"},
+340	            "created_at_platform_time": self.clock.now_platform(),
+341	            "created_at_local": format_platform_time(now_utc()),
+342	            "content": {"result": result},
+343	            "summary": "mock tool output",
+344	        })
+345	        self.budget.record_model_usage(task_id, segment_id, op_id, 8, 16, MOCK_COST_PER_CALL)
+346	        return {"operation_id": op_id, "result": result}
+347	
+348	    # ---------- 主流程：一题闭环 ----------
+349	    def run_one_task(self) -> dict:
+350	        """跑通一题 M1 闭环；返回摘要 dict。"""
+351	        summary: dict = {"transitions": [], "ok": False}
+352	
+353	        # T-01: IDLE → SYNCING
+354	        self._set_state(RunState.SYNCING, "T-01 startup")
+355	        snap = self.scheduler.get_snapshot()
+356	        self.clock.calibrate(snap.server_time)
+357	
+358	        if snap.task is None or snap.task_state != PlatformTaskState.OPEN:
+359	            self._set_state(RunState.WAITING, "T-03 no open task")
+360	            summary["transitions"] = self.state_history
+361	            return summary
+362	
+363	        task = snap.task
+364	        # 【G1】同题只提交一次：已 submit 过（无论结果）不得再走 T-02 重来
+365	        if task.local_task_id in self._submitted_task_ids:
+366	            self._set_state(RunState.BLOCKED,
+367	                            "G1 task already attempted this run, no double submit")
+368	            summary["transitions"] = self.state_history
+369	            summary["blocked_reason"] = "already_attempted"
+370	            return summary
+371	        # T-02 guard（§4.2 S-06）：仅 submission_status=NONE 才进 READY
+372	        if snap.submission_status != SubmissionStatus.NONE:
+373	            self._set_state(RunState.BLOCKED, "T-04 submission_status not NONE")
+374	            summary["transitions"] = self.state_history
+375	            return summary
+376	
+377	        # 【G2】记录本地题上下文（同 segment/task 校验的事实来源）
+378	        self.current_task_id = task.local_task_id
+379	        self.current_segment_id = task.segment_id
+380	
+381	        # 【M3b §7.2】T-02 READY 前 refresh
+382	        self.refresh_budget_deadline()
+383	
+384	        # T-02: → READY
+385	        self._set_state(RunState.READY, "T-02 consistent, task open, status NONE")
+386	        self._save_checkpoint({"task_id": task.local_task_id, "phase": "READY"})
+387	
+388	        # T-07: → RUNNING
+389	        cycle_id = f"cycle-{uuid.uuid4().hex[:8]}"
+390	        self._set_state(RunState.RUNNING, "T-07 start solving")
+391	        tool_out = self._call_mock_tool(task.local_task_id, task.segment_id, cycle_id)
+392	        note = self.model.complete(task.prompt_text)
+393	        self.budget.record_model_usage(task.local_task_id, task.segment_id,
+394	                                       self._next_op_id(), note["usage"]["tokens_in"],
+395	                                       note["usage"]["tokens_out"], note["cost_estimate"])
+396	
+397	        # T-09: → VERIFYING（候选 flag 关联 evidence）
+398	        self._set_state(RunState.VERIFYING, "T-09 candidate produced")
+399	        claim_op = self._next_op_id()
+400	        self.evidence.append({
+
+===== ToolSpec / ToolResult / TaskContext  [tool_registry.py L45-82 of 887] =====
+45	class ToolSpec:
+46	    name: str
+47	    capabilities: list[str] = field(default_factory=list)
+48	    network: NetworkNeed = NetworkNeed.NONE
+49	    timeout_s_default: int = 30
+50	    concurrency_weight: int = 1
+51	    input_schema: dict = field(default_factory=dict)
+52	    risk_level: str = "low"
+53	    forbidden_reason: str | None = None
+54	
+55	
+56	@dataclass
+57	class ToolResult:
+58	    status: str  # "ok" | "error"
+59	    error_kind: ToolErrorKind | None = None
+60	    stdout_ref: str | None = None
+61	    structured: dict | None = None
+62	    summary: str = ""
+63	    duration_ms: int = 0
+64	    truncated: bool = False
+65	    metrics: dict = field(default_factory=dict)
+66	
+67	
+68	@dataclass
+69	class TaskContext:
+70	    """execute 只允许 ctx.current_task 的授权目标。"""
+71	    current_task: str = ""
+72	    # 授权目标列表：[{protocol, host, port}, ...]
+73	    authorized_targets: list[dict] = field(default_factory=list)
+74	    data_dir: Path | None = None
+75	
+76	
+77	# ---------- 变形规范化（禁绕过） ----------
+78	_DECIMAL_IP_RE = re.compile(r"^\d{1,10}$")
+79	_HEX_IP_RE = re.compile(r"^0x[0-9a-fA-F]{1,8}$")
+80	_OCTAL_SEG_RE = re.compile(r"^0[0-7]{1,11}$")
+81	
+82	
+
+===== ToolRegistry.__init__ / register / visible_for / execute 开头  [tool_registry.py L622-690 of 887] =====
+622	class ToolRegistry:
+623	    """工具注册、授权范围和执行限制。"""
+624	
+625	    def __init__(self, *, egress_guard: EgressGuard | None = None,
+626	                 limiter=None, audit_fn=None, connection_log: list | None = None,
+627	                 default_concurrency: int = 3):
+628	        self._tools: dict[str, ToolSpec] = {}
+629	        self.egress = egress_guard or EgressGuard(
+630	            connection_log=connection_log if connection_log is not None else [])
+631	        self._limiter = limiter  # ConcurrencyLimiter；None 则用内置闸
+632	        self._audit = audit_fn or (lambda *a, **k: None)
+633	        # 【F-1】内置并发闸（默认 3，可配 2–4）
+634	        n = max(2, min(4, int(default_concurrency)))
+635	        self._local_limit = n
+636	        self._builtin_sem = threading.BoundedSemaphore(n)
+637	        self._active = 0
+638	        self._max_active = 0
+639	        self._active_lock = threading.Lock()
+640	
+641	    def register(self, tool: ToolSpec) -> None:
+642	        if tool.forbidden_reason:
+643	            self._audit("tool_forbidden_not_registered",
+644	                        {"name": tool.name, "reason": tool.forbidden_reason})
+645	            return
+646	        self._tools[tool.name] = tool
+647	
+648	    def visible_for(self, task) -> list[ToolSpec]:
+649	        return [t for t in self._tools.values() if not t.forbidden_reason]
+650	
+651	    def execute(self, name: str, args: dict, ctx: TaskContext) -> ToolResult:
+652	        t0 = time.monotonic()
+653	        tool = self._tools.get(name)
+654	        if tool is None:
+655	            return ToolResult(status="error", error_kind=ToolErrorKind.BAD_REQUEST,
+656	                              summary=f"unknown_tool:{name}",
+657	                              duration_ms=0)
+658	
+659	        # S-04 参数校验
+660	        v = validate_input_schema(tool.input_schema, args or {})
+661	        if not v.get("ok"):
+662	            kind = (ToolErrorKind.BAD_REQUEST if v.get("error_kind") == "BAD_REQUEST"
+663	                    else ToolErrorKind.DENIED_AUTH)
+664	            self._audit("tool_args_rejected",
+665	                        {"name": name, "detail": v.get("detail"),
+666	                         "error_kind": kind.value})
+667	            return ToolResult(status="error", error_kind=kind,
+668	                              summary=f"args_rejected:{v.get('detail')}",
+669	                              duration_ms=int((time.monotonic() - t0) * 1000))
+670	
+671	        # 默认拒绝：无 TASK_TARGET 不得发网络请求
+672	        if tool.network == NetworkNeed.NONE:
+673	            # 运行时也不允许网络（http_probe 等须 TASK_TARGET）
+674	            if "http" in tool.capabilities or "net" in tool.capabilities:
+675	                self._audit("tool_network_denied", {"name": name})
+676	                return ToolResult(
+677	                    status="error", error_kind=ToolErrorKind.DENIED_EGRESS,
+678	                    summary="network_capability_without_TASK_TARGET",
+679	                    duration_ms=int((time.monotonic() - t0) * 1000))
+680	
+681	        # 并发闸【F-1】：注入 limiter 优先；否则用内置 BoundedSemaphore（默认 3）
+682	        use_builtin = self._limiter is None
+683	        if not use_builtin:
+684	            if not self._limiter.acquire(purpose=f"tool:{name}",
+685	                                         timeout_s=float(tool.timeout_s_default)):
+686	                return ToolResult(status="error", error_kind=ToolErrorKind.TIMEOUT,
+687	                                  summary="concurrency_gate_timeout",
+688	                                  duration_ms=int((time.monotonic() - t0) * 1000))
+689	        else:
+690	            if not self._builtin_sem.acquire(timeout=float(tool.timeout_s_default)):
+
+===== PlatformTaskState / RunState  [types.py L8-31 of 151] =====
+8	class PlatformTaskState(str, Enum):
+9	    NO_TASK = "NO_TASK"
+10	    OPEN = "OPEN"
+11	    SETTLED = "SETTLED"
+12	    EXPIRED = "EXPIRED"
+13	    INCONSISTENT = "INCONSISTENT"
+14	    UNKNOWN = "UNKNOWN"
+15	    UNAVAILABLE = "UNAVAILABLE"
+16	
+17	
+18	class RunState(str, Enum):
+19	    IDLE = "IDLE"
+20	    SYNCING = "SYNCING"
+21	    READY = "READY"
+22	    RUNNING = "RUNNING"
+23	    VERIFYING = "VERIFYING"
+24	    SUBMITTING = "SUBMITTING"
+25	    SUBMISSION_UNKNOWN = "SUBMISSION_UNKNOWN"
+26	    SETTLED = "SETTLED"
+27	    WAITING = "WAITING"
+28	    BLOCKED = "BLOCKED"
+29	    HALTED = "HALTED"
+30	
+31	
